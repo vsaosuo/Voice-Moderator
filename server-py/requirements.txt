@@ -1,0 +1,9 @@
+livekit-agents
+livekit-plugins-assemblyai
+livekit-plugins-deepgram
+livekit-plugins-cartesia
+livekit-plugins-google
+livekit-plugins-turn-detector
+livekit-plugins-silero
+livekit-plugins-noise-cancellation
+python-dotenv
