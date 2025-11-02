@@ -37,10 +37,13 @@ async def main():
     logger.info(f"LiveKit API configured with URL: {api_url}")
     
     # Track muted participants
-    muted_participants = {}  # {participant_identity: mute_reason}
+    muted_participants = {}  # {participant_identity: {'reason': word, 'unmute_task': task}}
     
     # Banned words that trigger muting
     BANNED_WORDS = {'fuck', 'damn', 'shit', 'bitch', 'stupid'}  # Add more words as needed
+    
+    # Mute duration in seconds
+    MUTE_DURATION = 7
     
     # Initialize DeepGram STT with the http_session
     stt = deepgram.STT(
@@ -68,10 +71,46 @@ async def main():
         stt_stream = stt.stream()
         logger.info("DeepGram STT stream created successfully")
         
-        async def mute_participant(participant: rtc.RemoteParticipant, word: str, track_sid: str):
-            """Mute a participant using LiveKit server API"""
+        async def unmute_participant(participant: rtc.RemoteParticipant, track_sid: str):
+            """Unmute a participant after the timeout"""
             try:
-                logger.warning(f"MODERATOR ACTION: Muting {participant.identity} (track: {track_sid}) for saying '{word}' in room {room.name}")
+                logger.info(f"MODERATOR ACTION: Unmuting {participant.identity} (track: {track_sid}) after {MUTE_DURATION}s timeout")
+                
+                # Create the unmute request
+                unmute_request = api.MuteRoomTrackRequest(
+                    room=room.name,
+                    identity=participant.identity,
+                    track_sid=track_sid,
+                    muted=False
+                )
+                
+                # Use LiveKit server API to unmute the participant's audio track
+                response = await room_service.mute_published_track(unmute_request)
+                
+                # Remove from muted participants
+                if participant.identity in muted_participants:
+                    del muted_participants[participant.identity]
+                
+                logger.info(f"✓ Successfully unmuted {participant.identity}'s track {track_sid}")
+                
+                # Optionally send a message to the room
+                await localPart.publish_data(
+                    f"MODERATOR: {participant.identity} has been unmuted.".encode(),
+                    reliable=True
+                )
+                
+            except Exception as e:
+                logger.error(f"Failed to unmute {participant.identity}: {e}", exc_info=True)
+        
+        async def mute_participant(participant: rtc.RemoteParticipant, word: str, track_sid: str):
+            """Mute a participant using LiveKit server API for a limited time"""
+            try:
+                # Check if already muted
+                if participant.identity in muted_participants:
+                    logger.info(f"Participant {participant.identity} is already muted, skipping")
+                    return
+                
+                logger.warning(f"MODERATOR ACTION: Muting {participant.identity} (track: {track_sid}) for {MUTE_DURATION}s for saying '{word}' in room {room.name}")
                 
                 # Create the mute request with the ACTUAL track SID
                 mute_request = api.MuteRoomTrackRequest(
@@ -84,15 +123,25 @@ async def main():
                 # Use LiveKit server API to mute the participant's audio track
                 response = await room_service.mute_published_track(mute_request)
                 
-                muted_participants[participant.identity] = word
                 logger.info(f"✓ Successfully muted {participant.identity}'s track {track_sid}")
                 logger.info(f"Mute response: {response}")
                 
                 # Optionally send a message to the room
                 await localPart.publish_data(
-                    f"MODERATOR: {participant.identity} has been muted for violating community guidelines.".encode(),
+                    f"MODERATOR: {participant.identity} has been muted for {MUTE_DURATION} seconds for violating community guidelines.".encode(),
                     reliable=True
                 )
+                
+                # Schedule automatic unmute after MUTE_DURATION seconds
+                async def scheduled_unmute():
+                    await asyncio.sleep(MUTE_DURATION)
+                    await unmute_participant(participant, track_sid)
+                
+                unmute_task = asyncio.create_task(scheduled_unmute())
+                muted_participants[participant.identity] = {
+                    'reason': word,
+                    'unmute_task': unmute_task
+                }
                 
             except Exception as e:
                 logger.error(f"Failed to mute {participant.identity}: {e}", exc_info=True)
