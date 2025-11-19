@@ -40,7 +40,7 @@ async def main():
     muted_participants = {}  # {participant_identity: {'reason': word, 'unmute_task': task}}
     
     # Banned words that trigger muting
-    BANNED_WORDS = {'fuck', 'damn', 'shit', 'bitch', 'stupid'}  # Add more words as needed
+    BANNED_WORDS = {'dumb', 'damn', 'shit', 'crazy', 'stupid'}  # Add more words as needed
     
     # Mute duration in seconds
     MUTE_DURATION = 7
@@ -62,6 +62,29 @@ async def main():
     @room.on("participant_connected")
     def on_participant_connected(participant: rtc.RemoteParticipant):
         logger.info("participant connected: %s %s", participant.sid, participant.identity)
+    
+    @room.on("data_received")
+    def on_data_received(data_packet: rtc.DataPacket):
+        """Echo back data packets for RTT measurement"""
+        async def echo_data():
+            try:
+                # Decode the data to check if it's an RTT probe
+                message = data_packet.data.decode('utf-8')
+                
+                # Check if it's an RTT probe (for logging)
+                if '"type":"rtt-probe"' in message or '"type": "rtt-probe"' in message:
+                    logger.debug(f"Echoing RTT probe: {message[:50]}...")
+                
+                # Echo back the data immediately
+                await room.local_participant.publish_data(
+                    data_packet.data,
+                    reliable=False  # Use unreliable for lower latency
+                )
+            except Exception as e:
+                logger.error(f"Error echoing data packet: {e}")
+        
+        # Create task for async operation
+        asyncio.create_task(echo_data())
     
     async def receive_audio(stream: rtc.AudioStream, localPart: rtc.LocalParticipant, sender_participant: rtc.RemoteParticipant, track_publication: rtc.RemoteTrackPublication):
         logger.info(f"Bot monitoring audio from {sender_participant.identity} (SID: {sender_participant.sid}), Track SID: {track_publication.sid}")
@@ -170,7 +193,7 @@ async def main():
                 logger.error(f"Error processing transcriptions: {e}", exc_info=True)
         
         # Start processing transcriptions in background
-        transcription_task = asyncio.create_task(process_transcriptions())
+        # transcription_task = asyncio.create_task(process_transcriptions())  # Active this when needed to perform moderator actions
         audio_source = rtc.AudioSource(sample_rate=48000, num_channels=1)
         audio_track = rtc.LocalAudioTrack.create_audio_track("filtered_audio", audio_source)
         # Bot monitors only - doesn't relay
@@ -192,7 +215,7 @@ async def main():
                 stt_stream.push_frame(frame)
 
                 # DO NOT RELAY - participants hear each other's original audio directly
-                # await audio_source.capture_frame(frame)
+                await audio_source.capture_frame(frame)
                 
         except Exception as e:
             logger.error(f"Error in receive_audio: {e}", exc_info=True)

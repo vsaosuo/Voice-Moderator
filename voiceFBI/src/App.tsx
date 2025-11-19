@@ -1,9 +1,14 @@
-import { useState } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import './App.css'
 import { Room, RoomEvent, RemoteTrack, RemoteTrackPublication, RemoteParticipant } from 'livekit-client'
 import type { TranscriptionSegment } from 'livekit-client'
 import { createLocalAudioTrack } from 'livekit-client'
 
+interface RttMeasurement {
+  timestamp: number;
+  rtt: number;
+  packetId: string;
+}
 
 function App() {
   const LIVEKIT_URL = import.meta.env.VITE_LIVEKIT_URL as string
@@ -18,6 +23,70 @@ function App() {
   const [transcriptions, setTranscriptions] = useState<Array<{text: string, participant: string, timestamp: number}>>([])
   const [agentMessages, setAgentMessages] = useState<Array<{text: string, timestamp: number}>>([])
   const [selectedUser, setSelectedUser] = useState<string>('user1')
+  
+  // RTT measurement states
+  const [rttMeasurements, setRttMeasurements] = useState<RttMeasurement[]>([])
+  const [avgRtt, setAvgRtt] = useState<number>(0)
+  const [minRtt, setMinRtt] = useState<number>(0)
+  const [maxRtt, setMaxRtt] = useState<number>(0)
+  const sentPacketsRef = useRef<Map<string, number>>(new Map())
+  const rttIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [isRecording, setIsRecording] = useState(false)
+  
+  // Calculate RTT statistics whenever measurements change
+  useEffect(() => {
+    if (rttMeasurements.length === 0) return;
+    
+    const rtts = rttMeasurements.map(m => m.rtt);
+    const sum = rtts.reduce((a, b) => a + b, 0);
+    const avg = sum / rtts.length;
+    const min = Math.min(...rtts);
+    const max = Math.max(...rtts);
+    
+    setAvgRtt(avg);
+    setMinRtt(min);
+    setMaxRtt(max);
+  }, [rttMeasurements]);
+  
+  // Start sending RTT probe packets
+  const startRttMeasurement = (room: Room) => {
+    // Clear any existing interval
+    if (rttIntervalRef.current) {
+      clearInterval(rttIntervalRef.current);
+    }
+    
+    // Send RTT probe every 100ms
+    rttIntervalRef.current = setInterval(() => {
+      const packetId = `rtt-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      const timestamp = performance.now();
+      
+      // Store the sent time
+      sentPacketsRef.current.set(packetId, timestamp);
+      
+      // Send the probe packet as data message
+      const encoder = new TextEncoder();
+      const data = encoder.encode(JSON.stringify({ type: 'rtt-probe', id: packetId }));
+      
+      room.localParticipant.publishData(data, { reliable: false });
+      
+      // Clean up old packets (older than 10 seconds)
+      const cutoff = timestamp - 10000;
+      for (const [id, time] of sentPacketsRef.current.entries()) {
+        if (time < cutoff) {
+          sentPacketsRef.current.delete(id);
+        }
+      }
+    }, 100);
+  };
+  
+  // Stop RTT measurement
+  const stopRttMeasurement = () => {
+    if (rttIntervalRef.current) {
+      clearInterval(rttIntervalRef.current);
+      rttIntervalRef.current = null;
+    }
+    sentPacketsRef.current.clear();
+  };
 
   const connectToRoom = async () => {
     // Prevent connecting if already connected
@@ -155,6 +224,34 @@ function App() {
       // Listen for data messages from the agent
       room.on(RoomEvent.DataReceived, (payload: Uint8Array, participant) => {
         const message = new TextDecoder().decode(payload);
+        
+        // Try to parse as RTT probe response
+        try {
+          const data = JSON.parse(message);
+          if (data.type === 'rtt-probe' && data.id) {
+            const sentTime = sentPacketsRef.current.get(data.id);
+            if (sentTime !== undefined) {
+              const rtt = performance.now() - sentTime;
+              console.log(`🔄 RTT measurement: ${rtt.toFixed(2)}ms for packet ${data.id}`);
+              
+              setRttMeasurements(prev => {
+                const newMeasurements = [...prev, {
+                  timestamp: Date.now(),
+                  rtt,
+                  packetId: data.id
+                }];
+                // Keep only last 100 measurements
+                return newMeasurements.slice(-100);
+              });
+              
+              sentPacketsRef.current.delete(data.id);
+              return;
+            }
+          }
+        } catch {
+          // Not JSON or not an RTT probe, treat as regular message
+        }
+        
         console.log(`💬 Data from ${participant?.identity || 'agent'}:`, message);
         setAgentMessages(prev => [...prev, {
           text: message,
@@ -190,7 +287,11 @@ function App() {
       });
 
       setRoomState(room);
-      setIsConnecting(false)
+      setIsConnecting(false);
+      
+      // Start RTT measurement
+      startRttMeasurement(room);
+      console.log('🔄 Started RTT measurement');
     } catch (err) {
       console.error('Failed to connect:', err)
       setError(err instanceof Error ? err.message : 'Failed to connect to room')
@@ -200,6 +301,9 @@ function App() {
 
   const disconnectFromRoom = () => {
     if (roomState) {
+      // Stop RTT measurement
+      stopRttMeasurement();
+      
       // Remove all audio elements
       document.querySelectorAll('audio').forEach(el => el.remove());
       
@@ -208,6 +312,7 @@ function App() {
       setSubscribedTracks([])
       setTranscriptions([])
       setAgentMessages([])
+      setRttMeasurements([])
       console.log('Disconnected from room')
     }
   }
@@ -298,6 +403,50 @@ function App() {
                     <div className="text-xs text-slate-500 uppercase tracking-wide">Participants</div>
                     <div className="mt-1 font-medium text-slate-900">{roomState.numParticipants}</div>
                   </div>
+                </div>
+              </div>
+              
+              {/* RTT Statistics Panel */}
+              <div className="rounded-xl border bg-white p-6 shadow-sm">
+                <h2 className="text-sm font-semibold text-slate-700 uppercase tracking-wide">🔄 Round-Trip Time</h2>
+                <div className="mt-4 space-y-3">
+                  <div>
+                    <div className="text-xs text-slate-500 uppercase tracking-wide">Average</div>
+                    <div className="mt-1 font-bold text-2xl text-blue-600">
+                      {avgRtt > 0 ? `${avgRtt.toFixed(1)}ms` : '—'}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <div className="text-xs text-slate-500 uppercase tracking-wide">Min</div>
+                      <div className="mt-1 font-medium text-green-600">
+                        {minRtt > 0 ? `${minRtt.toFixed(1)}ms` : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500 uppercase tracking-wide">Max</div>
+                      <div className="mt-1 font-medium text-red-600">
+                        {maxRtt > 0 ? `${maxRtt.toFixed(1)}ms` : '—'}
+                      </div>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500 uppercase tracking-wide">Samples</div>
+                    <div className="mt-1 font-medium text-slate-900">{rttMeasurements.length}</div>
+                  </div>
+                  {rttMeasurements.length > 0 && (
+                    <div className="mt-4 pt-4 border-t">
+                      <div className="text-xs text-slate-500 uppercase tracking-wide mb-2">Last 10 Measurements</div>
+                      <div className="space-y-1 max-h-32 overflow-y-auto">
+                        {rttMeasurements.slice(-10).reverse().map((m, idx) => (
+                          <div key={m.packetId} className="text-xs text-slate-600 flex justify-between">
+                            <span>#{rttMeasurements.length - idx}</span>
+                            <span className="font-mono font-medium">{m.rtt.toFixed(2)}ms</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
